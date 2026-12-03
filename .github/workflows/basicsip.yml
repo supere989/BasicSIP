@@ -3,6 +3,7 @@ name: BasicSIP Linux
 on:
   push:
     branches: [main]
+    tags: ['basicsip-v*']
   pull_request:
     branches: [main]
 
@@ -20,14 +21,18 @@ jobs:
       run: |
         python3 -B -m unittest discover -s packaging/basicsip -p 'test_twilio*.py' -v
         node --test packaging/basicsip/twilio-functions/handlers.test.js
+    - name: Test installer ownership and repeat behavior
+      run: python3 -B -m unittest discover -s packaging/basicsip -p test_install.py -v
     - name: Install build dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libssl-dev zlib1g-dev libgtk-3-dev libpulse-dev libopus-dev
+        sudo apt-get install -y libssl-dev zlib1g-dev libgtk-3-dev libpulse-dev libopus-dev \
+          python3-gi gir1.2-gtk-3.0 dpkg-dev patchelf desktop-file-utils xvfb xauth x11-utils
     - name: Build Libre 4.6.0
       run: |
         mkdir -p build
         git clone --depth 1 --branch v4.6.0 https://github.com/baresip/re.git build/libre-source
+        test "$(git -C build/libre-source rev-parse HEAD)" = 2117298320abbf981211b405c9d6b7f3b1f961b4
         cmake -S build/libre-source -B build/libre -DCMAKE_BUILD_TYPE=Release \
           -DCMAKE_INSTALL_PREFIX="$PWD/build/libre-prefix" -DCMAKE_INSTALL_LIBDIR=lib
         cmake --build build/libre --parallel 2
@@ -40,14 +45,63 @@ jobs:
         cmake --build build/phone --parallel 2
         data="$PWD/test/data"
         (cd build/phone && ./test/selftest -d "$data")
-    - name: Check local bundle
+    - name: Install and verify the user launchers
       run: |
-        python3 packaging/basicsip/bundle.py \
-          --build build/phone --re-prefix build/libre-prefix \
-          --re-license build/libre-source/LICENSE --output build/bundle
+        sandbox=$(mktemp -d "${RUNNER_TEMP}/BasicSIP install.XXXXXXXX")
+        export HOME="$sandbox/home" XDG_DATA_HOME="$sandbox/share" XDG_CONFIG_HOME="$sandbox/config"
+        export PATH="/usr/bin:$PATH"
+        export CMAKE_BUILD_PARALLEL_LEVEL=2
+        mkdir -p "$HOME/.basicsip"
+        printf '%s\n' 'existing profile' > "$HOME/.basicsip/config"
+        ./install.sh
+        cli="$HOME/.local/bin/basicsip"
+        first=$(readlink -f "$cli")
+        ./install.sh
+        test "$first" = "$(readlink -f "$cli")"
+        test "$(cat "$HOME/.basicsip/config")" = 'existing profile'
         status=0
-        build/bundle/basicsip -h >build/launcher-help.txt 2>&1 || status=$?
+        "$cli" -h >build/launcher-help.txt 2>&1 || status=$?
         test "$status" -eq 254
         grep -Fq 'Usage: basicsip' build/launcher-help.txt
-        test ! -e build/bundle/bin/whisper-cli
-        test ! -e build/bundle/models
+        test -f "$(dirname "$first")/libexec/twilio_wizard.py"
+        test ! -e "$(dirname "$first")/bin/whisper-cli"
+        test ! -e "$(dirname "$first")/models"
+        /usr/bin/python3 - "$XDG_DATA_HOME/applications/org.basicsip.BasicSIP.desktop" "$cli" <<'PY'
+        import sys
+        from pathlib import Path
+        from gi.repository import Gio, GLib
+
+        desktop = Gio.DesktopAppInfo.new_from_filename(sys.argv[1])
+        assert desktop is not None
+        parsed, command = GLib.shell_parse_argv(desktop.get_commandline())
+        cli = Path(sys.argv[2])
+        assert parsed and command == [str(cli.readlink())]
+        assert Path(command[0]).resolve() == cli.resolve()
+        PY
+    - name: Build and test the Ubuntu package
+      run: |
+        version=0.1.0
+        if [ "$GITHUB_REF_TYPE" = tag ]; then
+          version=${GITHUB_REF_NAME#basicsip-v}
+        fi
+        /usr/bin/python3 packaging/basicsip/bundle.py \
+          --build build/phone --re-prefix build/libre-prefix \
+          --re-license build/libre-source/LICENSE --output build/bundle
+        /usr/bin/python3 packaging/basicsip/deb.py \
+          --bundle build/bundle --version "$version" --output build/release
+        (cd build/release && sha256sum --check SHA256SUMS)
+        package="$PWD/build/release/basicsip_${version}_amd64.deb"
+        test "$(dpkg-deb -f "$package" Version)" = "$version"
+        test "$(dpkg-deb -f "$package" Architecture)" = amd64
+        sudo apt-get install -y --no-install-recommends "$package"
+        desktop-file-validate /usr/share/applications/org.basicsip.BasicSIP.desktop
+        dbus-run-session -- xvfb-run -a /usr/bin/python3 packaging/basicsip/smoke_deb.py
+    - name: Upload checked release files
+      if: startsWith(github.ref, 'refs/tags/basicsip-v')
+      uses: actions/upload-artifact@v7
+      with:
+        name: basicsip-ubuntu-24.04-amd64
+        path: |
+          build/release/*.deb
+          build/release/SHA256SUMS
+        if-no-files-found: error

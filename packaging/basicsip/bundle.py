@@ -10,10 +10,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("build", "re-prefix", "re-license", "output"):
         parser.add_argument("--" + flag, type=Path, required=True)
+    parser.add_argument("--desktop-launcher", type=Path,
+                        help="absolute launcher path for an installed desktop entry")
+    for flag in ("whisper-cli", "whisper-model", "whisper-license", "whisper-model-license"):
+        parser.add_argument("--" + flag, type=Path)
     args = parser.parse_args()
     output = args.output.resolve()
     if output.exists():
         parser.error(f"Output already exists: {output}")
+    if args.desktop_launcher is not None and not args.desktop_launcher.is_absolute():
+        parser.error("The desktop launcher path must be absolute.")
     source = Path(__file__).resolve().parent
     repo = source.parent.parent
     files = {
@@ -26,6 +32,13 @@ def main():
         "defaults/config": source / "config",
         "defaults/accounts": source / "accounts",
     }
+    captions = (args.whisper_cli, args.whisper_model, args.whisper_license, args.whisper_model_license)
+    if any(captions):
+        if not all(captions):
+            parser.error("The Whisper executable, model, and both licenses are required together.")
+        files.update(zip(("bin/whisper-cli", "models/ggml-base.en.bin", "licenses/whisper.cpp",
+                          "licenses/openai-whisper"),
+                         captions))
     for name in ("twilio_api.py", "twilio_setup.py", "twilio_wizard.py"):
         files[f"libexec/{name}"] = source / name
     for name in ("account", "auconv", "aufile", "auresamp", "ausine", "contact",
@@ -44,7 +57,7 @@ def main():
             shutil.copy2(src, dest)
         (staging / "basicsip").chmod(0o755)
         entry = (repo / "share/org.basicsip.BasicSIP.desktop").read_text()
-        launcher = str(output / "basicsip")
+        launcher = str(args.desktop_launcher or output / "basicsip")
         for ch in ('\\', '"', '$', '`'):
             launcher = launcher.replace(ch, '\\' + ch)
         launcher = launcher.replace('\\', '\\\\').replace('%', '%%')

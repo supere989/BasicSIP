@@ -28,6 +28,11 @@ env.pop("BASICSIP_TWILIO_PROFILE_ID", None)
 env.pop("BASICSIP_TWILIO_SETUP", None)
 if env.get("WAYLAND_DISPLAY") and not env.get("GDK_BACKEND"):
     env["GDK_BACKEND"] = "wayland"
+whisper = root / "bin/whisper-cli"
+model = root / "models/ggml-base.en.bin"
+if whisper.is_file() and model.is_file():
+    env.setdefault("BASICSIP_WHISPER_CLI", str(whisper))
+    env.setdefault("BASICSIP_WHISPER_MODEL", str(model))
 helper = root / "libexec" / "twilio_wizard.py"
 if helper.is_file():
     env["BASICSIP_TWILIO_SETUP"] = str(helper)
