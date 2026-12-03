@@ -21,8 +21,32 @@ def seed(profile, template):
 
 
 root = Path(__file__).resolve().parent
-profile = Path(os.environ.get("BASICSIP_PROFILE", Path.home() / ".basicsip")).resolve()
 args = sys.argv[1:]
+env = os.environ.copy()
+env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(root / "lib"), env.get("LD_LIBRARY_PATH"))))
+env.pop("BASICSIP_TWILIO_PROFILE_ID", None)
+env.pop("BASICSIP_TWILIO_SETUP", None)
+if env.get("WAYLAND_DISPLAY") and not env.get("GDK_BACKEND"):
+    env["GDK_BACKEND"] = "wayland"
+helper = root / "libexec" / "twilio_wizard.py"
+if helper.is_file():
+    env["BASICSIP_TWILIO_SETUP"] = str(helper)
+
+if args and args[0] in ("--setup-twilio", "--twilio-phone"):
+    if len(args) != 1 or not helper.is_file():
+        sys.exit("BasicSIP Twilio commands require the complete desktop bundle and no extra arguments.")
+    if args[0] == "--setup-twilio":
+        os.execve(sys.executable, [sys.executable, str(helper)], env)
+    sys.path.insert(0, str(helper.parent))
+    from twilio_setup import Setup, SetupError
+    try:
+        Setup().start_phone(root, env)
+    except SetupError as error:
+        sys.exit(str(error))
+    except OSError:
+        sys.exit("Could not start or unlock the dedicated BasicSIP Twilio phone.")
+
+profile = Path(os.environ.get("BASICSIP_PROFILE", Path.home() / ".basicsip")).resolve()
 if "-f" in args:
     index = args.index("-f")
     if index + 1 >= len(args):
@@ -34,10 +58,6 @@ if "-h" not in args and "-?" not in args:
     for name in ("config", "accounts"):
         seed(profile, root / "defaults" / name)
 
-env = os.environ.copy()
-env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(root / "lib"), env.get("LD_LIBRARY_PATH"))))
-if env.get("WAYLAND_DISPLAY") and not env.get("GDK_BACKEND"):
-    env["GDK_BACKEND"] = "wayland"
 os.chdir(root)
 engine = str(root / "bin" / "basicsip")
 os.execve(engine, [engine, "-f", str(profile), "-p", str(root / "sounds"), *args], env)

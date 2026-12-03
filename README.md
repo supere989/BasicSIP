@@ -46,9 +46,21 @@ The resulting directory is a local build for compatible Linux systems. It uses t
 
 The launcher creates a private profile at `~/.basicsip` on first run. Use `-f /path/to/profile` to keep a separate profile. The starter account listens on `127.0.0.1:15060` and uses local SIP without registration. To try it, call `sip:basicsip@127.0.0.1:15060` from a second local SIP client listening on a different port.
 
-Use the **Phone menu** to dial a SIP URI or choose **Audio Devices**. For a provider account, use the provider's settings and update the private profile's loopback bind and transport to match your installation. See the [Baresip configuration guide](https://github.com/baresip/baresip/wiki/Configuration) for profile syntax. Keep credentials in your local profile or credential manager.
+Use the **Phone menu** to dial a SIP URI or choose **Audio Devices**. For a manually configured provider account, use the provider's settings and update the private profile's loopback bind and transport to match your installation. See the [Baresip configuration guide](https://github.com/baresip/baresip/wiki/Configuration) for profile syntax. Keep credentials in your credential manager.
 
 Choose **Minimize to System Tray** when a compatible desktop tray host is available. Activate the tray icon to restore the phone and any active call window.
+
+## Set up Twilio
+
+Open **Phone menu → Twilio Setup…**, or run `./build/bundle/basicsip --setup-twilio`. Install KDE Wallet and GTK's Python GObject bindings (`python3-gi` and `gir1.2-gtk-3.0` on Debian and Ubuntu). BasicSIP uses the desktop KWallet by default. If you already use the `kwsecret` KWallet helper, set `BASICSIP_KWSECRET` to its absolute executable path before launching BasicSIP. The optional `BASICSIP_KWSECRET_DBUS_ADDRESS` selects a local Unix session bus for that helper alone.
+
+1. Enter your Twilio Account SID, then use an API Key SID and secret or the account Auth Token. Choose **Preview setup** to review the dedicated domain and SIP username. Choose **Apply setup** to provision them in that account or subaccount. BasicSIP saves the API and generated SIP credentials in KWallet and stores only setup metadata and a dedicated phone profile locally. The profile uses verified SIP TLS and requires SRTP. Signing in again with the same account resumes the same setup.
+2. Select **Start dedicated phone**, wait for **Registered over TLS**, then select **Load Twilio numbers**. Choose an owned number and confirm **Ring this phone…**. Answer on the dedicated phone and listen for the spoken phrase. Twilio may charge for the test call. The wizard can show Twilio's call status, and you can confirm the audio yourself. If a request ends without a definitive result, check Twilio Console before clearing or retrying it. The speaking test leaves number routes unchanged.
+3. If you want number routing or PSTN dialing, configure a [protected voice handler](packaging/basicsip/twilio-functions/README.md) in the Twilio account you administer. Review and confirm changes under **Call routing**. For outbound calling use an explicit destination allowlist and an owned caller ID. BasicSIP enables call authentication only for the dedicated credentials. For incoming numbers with an existing application, trunk, or unknown handler, copy the wizard's SIP TwiML fragment into that handler using your usual change process. A number with no existing route can be pointed to the approved HTTPS handler after review.
+
+Start the saved profile again from the wizard or run `./build/bundle/basicsip --twilio-phone`. The loopback profile and other `-f` profiles remain independent. See Twilio's [SIP registration](https://www.twilio.com/docs/voice/api/sip-registration) and [secure media](https://www.twilio.com/docs/voice/api/secure-media) documentation for provider requirements.
+
+For optional outbound routing, a restricted Twilio API key must be able to read the [SIP domain's IP access-control list mappings](https://www.twilio.com/docs/voice/sip/api/sip-ipaccesscontrollistmapping-resource). BasicSIP confirms the domain uses only its dedicated call credentials before it attaches the protected webhook.
 
 ## Enable offline captions
 

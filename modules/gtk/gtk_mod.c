@@ -64,6 +64,7 @@ struct gtk_mod {
 	struct mqueue *mq;
 	int call_history_length;
 	GApplication *app;
+	GSimpleAction *twilio_registered;
 	struct gtk_tray *tray;
 	GtkWidget *tray_menu_item;
 	bool tray_hidden;
@@ -117,6 +118,7 @@ enum gtk_mod_events {
 	MQ_ANSWER,
 	MQ_HANGUP,
 	MQ_SELECT_UA,
+	MQ_TWILIO_REGISTRATION,
 #ifdef GTK_WITH_PULSE
 	MQ_AUDIO_DEVICES,
 #endif
@@ -695,6 +697,9 @@ static void event_handler(enum bevent_ev ev, struct bevent *event, void *arg)
 	case BEVENT_REGISTER_OK:
 	case BEVENT_REGISTER_FAIL:
 		accounts_menu_set_status(mod, ua, ev);
+		if (mod->twilio_registered)
+			g_simple_action_set_state(mod->twilio_registered,
+						  g_variant_new_boolean(ev == BEVENT_REGISTER_OK));
 		break;
 
 #ifdef USE_NOTIFICATIONS
@@ -1179,6 +1184,13 @@ static void mqueue_handler(int id, void *data, void *arg)
 		ua = data;
 		gtk_current_ua_set(ua);
 		break;
+	case MQ_TWILIO_REGISTRATION:
+		gdk_threads_enter();
+		if (mod->twilio_registered)
+			g_simple_action_set_state(mod->twilio_registered,
+						  g_variant_new_boolean(ua && ua_isregistered(ua)));
+		gdk_threads_leave();
+		break;
 #ifdef GTK_WITH_PULSE
 	case MQ_AUDIO_DEVICES:
 		gtk_audio_devices_apply(mod->devices);
@@ -1203,6 +1215,36 @@ static void menu_on_audio_devices(GtkMenuItem *item, struct gtk_mod *mod)
 			       mod->menu_window ? GTK_WINDOW(mod->menu_window) : NULL);
 }
 #endif
+
+
+static void menu_on_twilio_setup(GtkMenuItem *item, struct gtk_mod *mod)
+{
+	const char *helper = g_getenv("BASICSIP_TWILIO_SETUP");
+	gchar *argv[] = {"python3", (gchar *)helper, NULL};
+	GError *error = NULL;
+	GtkWidget *dialog;
+
+	(void)item;
+	if (helper && g_path_is_absolute(helper) &&
+	    g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &error))
+		return;
+
+	g_clear_error(&error);
+	dialog = gtk_message_dialog_new(mod->menu_window ? GTK_WINDOW(mod->menu_window) : NULL,
+		GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE,
+		"Could not open Twilio setup. Check that Python and GTK bindings are installed.");
+	g_signal_connect_swapped(dialog, "response", G_CALLBACK(gtk_widget_destroy), dialog);
+	gtk_widget_show(dialog);
+}
+
+
+static void twilio_registration_read_only(GSimpleAction *action,
+					  GVariant *state, gpointer arg)
+{
+	(void)action;
+	(void)state;
+	(void)arg;
+}
 
 
 #if GTK_CHECK_VERSION(3,20,0)
@@ -1584,6 +1626,8 @@ static int gtk_thread(void *arg)
 	GError *err = NULL;
 	struct le *le;
 	GtkIconTheme *theme;
+	const char *twilio_profile = g_getenv("BASICSIP_TWILIO_PROFILE_ID");
+	gchar *instance_id = NULL;
 
 	gdk_threads_init();
 	gtk_init_desktop(mod);
@@ -1592,8 +1636,19 @@ static int gtk_thread(void *arg)
 #endif
 
 	g_set_application_name(APP_NAME);
-	mod->app = g_application_new(APP_ID,
-					G_APPLICATION_FLAGS_NONE);
+	if (twilio_profile && strlen(twilio_profile) == 32 &&
+	    g_regex_match_simple("^[0-9a-f]{32}$", twilio_profile, 0, 0))
+		instance_id = g_strconcat(APP_ID, ".Twilio.p", twilio_profile, NULL);
+	mod->app = g_application_new(instance_id ? instance_id : APP_ID,
+				    G_APPLICATION_FLAGS_NONE);
+	if (instance_id) {
+		mod->twilio_registered = g_simple_action_new_stateful("registered-tls", NULL,
+								    g_variant_new_boolean(FALSE));
+		g_signal_connect(mod->twilio_registered, "change-state",
+				 G_CALLBACK(twilio_registration_read_only), NULL);
+		g_action_map_add_action(G_ACTION_MAP(mod->app), G_ACTION(mod->twilio_registered));
+	}
+	g_free(instance_id);
 
 	g_application_register(G_APPLICATION (mod->app), NULL, &err);
 	if (err != NULL) {
@@ -1744,6 +1799,12 @@ static int gtk_thread(void *arg)
 	}
 #endif
 
+	if (g_getenv("BASICSIP_TWILIO_SETUP")) {
+		item = gtk_menu_item_new_with_label("Twilio Setup…");
+		g_signal_connect(item, "activate", G_CALLBACK(menu_on_twilio_setup), mod);
+		gtk_menu_shell_append(app_menu, item);
+	}
+
 	gtk_menu_shell_append(app_menu, gtk_separator_menu_item_new());
 
 	theme = gtk_icon_theme_get_default();
@@ -1784,6 +1845,8 @@ static int gtk_thread(void *arg)
 	info("gtk_menu starting\n");
 
 	bevent_register(event_handler, mod);
+	if (mod->twilio_registered && mqueue_push(mod->mq, MQ_TWILIO_REGISTRATION, NULL))
+		warning("gtk: could not request the managed Twilio registration status\n");
 	gdk_threads_enter();
 	mod->run = true;
 #ifdef GTK_WITH_PULSE
@@ -1797,6 +1860,10 @@ static int gtk_thread(void *arg)
 #if GTK_CHECK_VERSION(3,20,0)
 	system_appearance_stop(mod);
 #endif
+	if (mod->twilio_registered) {
+		g_action_map_remove_action(G_ACTION_MAP(mod->app), "registered-tls");
+		g_clear_object(&mod->twilio_registered);
+	}
 	gdk_threads_leave();
 	bevent_unregister(event_handler);
 #if GTK_CHECK_VERSION(3,20,0)

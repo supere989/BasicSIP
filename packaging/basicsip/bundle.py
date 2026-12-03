@@ -26,6 +26,8 @@ def main():
         "defaults/config": source / "config",
         "defaults/accounts": source / "accounts",
     }
+    for name in ("twilio_api.py", "twilio_setup.py", "twilio_wizard.py"):
+        files[f"libexec/{name}"] = source / name
     for name in ("account", "auconv", "aufile", "auresamp", "ausine", "contact",
                  "g711", "gtk", "menu", "opus", "pulse", "srtp", "stdio",
                  "stun", "uuid"):
