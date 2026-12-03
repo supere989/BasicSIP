@@ -359,6 +359,16 @@ static int switch_audio_player(struct re_printf *pf, void *arg)
 }
 
 
+static int switch_ringtone_device(struct re_printf *pf, void *arg)
+{
+	const struct cmd_arg *carg = arg;
+	int err = menu_set_ringtone_device(carg->prm);
+	if (err)
+		(void)re_hprintf(pf, "could not set ringtone output (%m)\n", err);
+	return err;
+}
+
+
 static int switch_audio_source(struct re_printf *pf, void *arg)
 {
 	const struct cmd_arg *carg = arg;
@@ -1465,6 +1475,7 @@ static const struct cmd cmdv[] = {
                              "direction.",              cmd_answerdir        },
 {"answermode",0,    CMD_PRM, "Set answer mode",         cmd_set_answermode   },
 {"auplay",    0,    CMD_PRM, "Switch audio player",     switch_audio_player  },
+{"auring",    0,    CMD_PRM, "Switch Pulse ringtone output", switch_ringtone_device },
 {"ausrc",     0,    CMD_PRM, "Switch audio source",     switch_audio_source  },
 {"callstat",  'c',        0, "Call status",             ua_print_call_status },
 {"dial",      'd',  CMD_PRM, "Dial",                    dial_handler         },

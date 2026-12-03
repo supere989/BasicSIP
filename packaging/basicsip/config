@@ -1,0 +1,25 @@
+# Standalone starter profile. SIP and RTP stay on loopback for local testing.
+net_interface 127.0.0.1
+sip_listen 127.0.0.1:15060
+sip_transports udp
+sip_trans_def udp
+audio_player pulse,
+audio_source pulse,
+audio_alert pulse,
+# BasicSIP prefers Opus, falls back to G.711, and requests 48 kHz local audio.
+module_path modules
+module stdio.so
+module opus.so
+module g711.so
+module auconv.so
+module auresamp.so
+module pulse.so
+module srtp.so
+module stun.so
+module uuid.so
+module_app account.so
+module_app menu.so
+module_app contact.so
+module_app gtk.so
+gtk_use_window yes
+gtk_use_status_icon no

@@ -259,6 +259,7 @@ struct call *menu_find_call(call_match_h *matchh, const struct call *exclude)
 static void menu_stop_play(void)
 {
 	menu.play = mem_deref(menu.play);
+	menu.ringing = NULL;
 	menu.ringback = false;
 	tmr_cancel(&menu.tmr_play);
 }
@@ -351,6 +352,45 @@ static bool menu_play(const struct call *call,
 }
 
 
+static bool play_ringtone(const struct call *call)
+{
+	if (!menu_play(call, "ring_aufile", "ring.wav", -1, DEVICE_ALERT))
+		return false;
+	menu.ringing = call;
+	return true;
+}
+
+
+int menu_set_ringtone_device(const char *device)
+{
+	struct config_audio *cfg = &conf_config()->audio;
+	const struct call *ringing = menu.play ? menu.ringing : NULL;
+	char previous_mod[sizeof(cfg->alert_mod)];
+	char previous_device[sizeof(cfg->alert_dev)];
+
+	if (!str_isset(device) || str_len(device) >= sizeof(cfg->alert_dev) ||
+	    !auplay_find(baresip_auplayl(), "pulse"))
+		return EINVAL;
+
+	str_ncpy(previous_mod, cfg->alert_mod, sizeof(previous_mod));
+	str_ncpy(previous_device, cfg->alert_dev, sizeof(previous_device));
+	str_ncpy(cfg->alert_mod, "pulse", sizeof(cfg->alert_mod));
+	str_ncpy(cfg->alert_dev, device, sizeof(cfg->alert_dev));
+	if (!ringing || call_state(ringing) != CALL_STATE_INCOMING)
+		return 0;
+	if (play_ringtone(ringing)) {
+		info("menu: live incoming ringtone rerouted\n");
+		return 0;
+	}
+
+	str_ncpy(cfg->alert_mod, previous_mod, sizeof(cfg->alert_mod));
+	str_ncpy(cfg->alert_dev, previous_device, sizeof(cfg->alert_dev));
+	if (!play_ringtone(ringing))
+		warning("menu: could not restore incoming ringtone\n");
+	return ENODEV;
+}
+
+
 static void play_incoming(const struct call *call)
 {
 
@@ -363,7 +403,7 @@ static void play_incoming(const struct call *call)
 	}
 	else if (menu.curcall == call) {
 		/* Alert user */
-		menu_play(call, "ring_aufile", "ring.wav", -1, DEVICE_ALERT);
+		(void)play_ringtone(call);
 	}
 }
 

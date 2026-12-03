@@ -110,7 +110,7 @@ int opus_decode_pkloss(struct audec_state *ads,
 		       const uint8_t *buf, size_t len)
 {
 	int n;
-	opus_int32 frame_size;
+	opus_int32 frame_size = 0;
 	size_t nsamp = 0;
 	bool fec;
 
@@ -121,9 +121,13 @@ int opus_decode_pkloss(struct audec_state *ads,
 	 * FEC=0 -> use PLC
 	 * FEC=1 -> use inband FEC
 	 */
-	fec = opus_packet_loss > 0;
+	fec = opus_packet_loss > 0 && buf && len;
 
 	opus_decoder_ctl(ads->dec, OPUS_GET_LAST_PACKET_DURATION(&frame_size));
+	if (!frame_size && aucodec_basicsip_enabled())
+		frame_size = 960; /* 20 ms at 48 kHz before the first packet */
+	if ((size_t)frame_size * ads->ch > *sampc)
+		return ENOMEM;
 
 	switch (fmt) {
 

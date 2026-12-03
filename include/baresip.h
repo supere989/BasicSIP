@@ -1282,6 +1282,8 @@ struct aucodec {
 };
 
 void aucodec_register(struct list *aucodecl, struct aucodec *ac);
+void aucodec_enable_basicsip(void);
+bool aucodec_basicsip_enabled(void);
 void aucodec_unregister(struct aucodec *ac);
 const struct aucodec *aucodec_find(const struct list *aucodecl,
 				   const char *name, uint32_t srate,
@@ -1444,6 +1446,8 @@ void audio_mute(struct audio *a, bool muted);
 bool audio_ismuted(const struct audio *a);
 int  audio_set_devicename(struct audio *a, const char *src, const char *play);
 int  audio_set_source(struct audio *au, const char *mod, const char *device);
+int  audio_configure_source(struct audio *au, const char *mod,
+			    const char *device);
 int  audio_set_player(struct audio *au, const char *mod, const char *device);
 void audio_level_put(const struct audio *au, bool tx, double lvl);
 int  audio_level_get(const struct audio *au, double *level);
@@ -1527,6 +1531,18 @@ struct stream_param {
 
 struct jbuf_stat;
 
+/** Audio/video RTCP values with separate monotonic update times. */
+struct stream_rtcp_report {
+	uint64_t tx_updated_ms;
+	uint64_t rx_updated_ms;
+	uint64_t rtt_updated_ms;
+	uint32_t tx_jitter_us;
+	uint32_t rx_jitter_us;
+	uint32_t rtt_us;
+	int tx_lost;
+	int rx_lost;
+};
+
 typedef void (stream_mnatconn_h)(struct stream *strm, void *arg);
 typedef void (stream_rtpestab_h)(struct stream *strm, void *arg);
 typedef void (stream_rtcp_h)(struct stream *strm,
@@ -1535,6 +1551,8 @@ typedef void (stream_error_h)(struct stream *strm, int err, void *arg);
 
 int stream_update(struct stream *s);
 const struct rtcp_stats *stream_rtcp_stats(const struct stream *strm);
+void stream_rtcp_get_report(const struct stream *strm,
+			    struct stream_rtcp_report *report);
 int stream_jbuf_stats(const struct stream *strm, struct jbuf_stat *s);
 struct sdp_media *stream_sdpmedia(const struct stream *s);
 uint32_t stream_metric_get_tx_n_packets(const struct stream *strm);

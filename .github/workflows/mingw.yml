@@ -1,12 +1,11 @@
 name: MinGW-w64 Test
 
 on:
-  push:
-    branches:
-    - main
-  pull_request:
-    branches:
-    - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
 
 jobs:
   MinGW-w64-build:

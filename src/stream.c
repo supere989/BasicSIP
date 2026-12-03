@@ -57,6 +57,8 @@ struct stream {
 	enum sdp_dir ldir;       /**< SDP direction of the stream           */
 	struct rtp_sock *rtp;    /**< RTP Socket                            */
 	struct rtcp_stats rtcp_stats;/**< RTCP statistics                   */
+	struct stream_rtcp_report rtcp_report;
+	uint32_t rtcp_tx_srate;
 	const struct mnat *mnat; /**< Media NAT traversal module            */
 	struct mnat_media *mns;  /**< Media NAT traversal state             */
 	const struct menc *menc; /**< Media encryption module               */
@@ -344,14 +346,53 @@ static void check_rtp_handler(void *arg)
 }
 
 
+static void update_rtcp_report(struct stream *strm, uint32_t ssrc,
+			       const struct rtcp_rr *blocks, size_t count)
+{
+	struct stream_rtcp_report *report = &strm->rtcp_report;
+	const struct rtcp_stats *stats = &strm->rtcp_stats;
+	const uint32_t local_ssrc = rtp_sess_ssrc(strm->rtp);
+	const uint64_t now = tmr_jiffies();
+	int err = rtcp_stats(strm->rtp, ssrc, &strm->rtcp_stats);
+
+	if (err) {
+		debug("stream: RTCP statistics unavailable (%m)\n", err);
+		return;
+	}
+
+	if (stats->rx.sent) {
+		report->rx_updated_ms = now;
+		report->rx_jitter_us = stats->rx.jit;
+		report->rx_lost = stats->rx.lost;
+	}
+
+	for (size_t i = 0; blocks && i < count; ++i) {
+		const struct rtcp_rr *block = &blocks[i];
+		if (block->ssrc != local_ssrc)
+			continue;
+		if (strm->rtcp_tx_srate) {
+			report->tx_updated_ms = now;
+			report->tx_jitter_us = (uint32_t)min(UINT32_MAX,
+				1000000ULL * block->jitter / strm->rtcp_tx_srate);
+			report->tx_lost = block->lost;
+		}
+		if (block->lsr && block->dlsr) {
+			rtcp_calc_rtt(&report->rtt_us, block->lsr, block->dlsr);
+			report->rtt_updated_ms = now;
+		}
+		break;
+	}
+}
+
+
 void stream_process_rtcp(struct stream *strm, struct rtcp_msg *msg)
 {
-	if (msg->hdr.pt == RTCP_SR && msg->hdr.count) {
-		(void)rtcp_stats(strm->rtp, msg->r.sr.ssrc, &strm->rtcp_stats);
-	}
-	else if (msg->hdr.pt == RTCP_RR) { /* maybe rtx.ssrc RFC 4588 */
-		(void)rtcp_stats(strm->rtp, msg->r.rr.ssrc, &strm->rtcp_stats);
-	}
+	if (msg->hdr.pt == RTCP_SR)
+		update_rtcp_report(strm, msg->r.sr.ssrc, msg->r.sr.rrv,
+				   msg->hdr.count);
+	else if (msg->hdr.pt == RTCP_RR)
+		update_rtcp_report(strm, msg->r.rr.ssrc, msg->r.rr.rrv,
+				   msg->hdr.count);
 
 	if (strm->rtcph)
 		strm->rtcph(strm, msg, strm->arg);
@@ -1049,8 +1090,10 @@ void stream_set_srate(struct stream *s, uint32_t srate_tx, uint32_t srate_rx)
 	if (!s)
 		return;
 
-	if (srate_tx)
+	if (srate_tx) {
+		s->rtcp_tx_srate = srate_tx;
 		rtcp_set_srate_tx(s->rtp, srate_tx);
+	}
 	if (srate_rx) {
 		rtcp_set_srate_rx(s->rtp, srate_rx);
 		rtprecv_set_srate(s->rx, srate_rx);
@@ -1141,6 +1184,15 @@ void stream_set_session_handlers(struct stream *strm,
 const struct rtcp_stats *stream_rtcp_stats(const struct stream *strm)
 {
 	return strm ? &strm->rtcp_stats : NULL;
+}
+
+
+/** Copy the RTCP report on the core thread. Zero timestamps are unmeasured. */
+void stream_rtcp_get_report(const struct stream *strm,
+			    struct stream_rtcp_report *report)
+{
+	if (report)
+		*report = strm ? strm->rtcp_report : (struct stream_rtcp_report){0};
 }
 
 

@@ -1,0 +1,1 @@
+<sip:basicsip@127.0.0.1:15060>;regint=0;audio_codecs=opus/48000/2,PCMU/8000/1,PCMA/8000/1;answermode=manual

@@ -14,6 +14,11 @@ struct opus_param {
 	opus_int32 dtx;
 };
 
+enum {
+	OPUS_BASICSIP_BITRATE = 128000,
+	OPUS_BASICSIP_FULLBAND_MIN_BITRATE = 64000,
+};
+
 
 /* Encode */
 int opus_encode_update(struct auenc_state **aesp, const struct aucodec *ac,

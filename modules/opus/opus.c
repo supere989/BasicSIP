@@ -93,6 +93,24 @@ void opus_mirror_params(const char *x)
 }
 
 
+static int basicsip_init(void)
+{
+	opus.srate = 48000;
+	opus.ch = 2;
+	opus.fmtp = "maxplaybackrate=48000;sprop-maxcapturerate=48000;"
+		    "maxaveragebitrate=128000;stereo=1;sprop-stereo=1;"
+		    "cbr=0;usedtx=0";
+	opus.fmtp_ench = NULL;
+	opus.fmtp_cmph = NULL;
+	opus_mirror = false;
+	opus_complexity = 10;
+	opus_application = OPUS_APPLICATION_AUDIO;
+	opus_packet_loss = 0;
+	aucodec_register(baresip_aucodecl(), &opus);
+	return 0;
+}
+
+
 static int module_init(void)
 {
 	struct conf *conf = conf_cur();
@@ -101,6 +119,9 @@ static int module_init(void)
 	bool b, stereo = true, sprop_stereo = true;
 	struct pl pl;
 	int n = 0;
+
+	if (aucodec_basicsip_enabled())
+		return basicsip_init();
 
 	fmtp[0] = '\0';
 	fmtp_mirror[0] = '\0';

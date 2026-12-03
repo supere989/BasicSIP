@@ -7,8 +7,32 @@
 #include <re.h>
 #include <baresip.h>
 #include <gtk/gtk.h>
+#include "captions.h"
 #include "gtk_mod.h"
 #include <string.h>
+
+enum {
+	MEDIA_REFRESH_MS = 1000,
+	RTCP_STALE_MS = 15000,
+};
+
+enum network_status {
+	NETWORK_WAITING,
+	NETWORK_PARTIAL,
+	NETWORK_MEASURED,
+	NETWORK_STALE,
+};
+
+struct call_media_view {
+	char codec[128];
+	char network[512];
+};
+
+struct call_media_interval {
+	uint64_t time_ms;
+	uint32_t sent_bytes;
+	uint32_t received_bytes;
+};
 
 struct call_window {
 	struct gtk_mod *mod;
@@ -23,18 +47,30 @@ struct call_window {
 	} vu;
 	struct transfer_dialog *transfer_dialog;
 	struct dial_dialog *attended_transfer_dial;
+	struct captions_panel *captions;
 	GtkWidget *window;
 	GtkLabel *status;
 	GtkLabel *duration;
+	GtkLabel *codec;
+	GtkLabel *network;
+	struct tmr media_timer;
+	mtx_t *media_lock;
+	struct call_media_view media_view;
+	struct call_media_interval media_interval;
+	enum network_status network_status;
+	unsigned media_updates;
+	unsigned media_skipped;
 	struct {
 		GtkWidget *hangup, *transfer, *hold, *mute, *attended_transfer;
 	} buttons;
 	struct {
 		GtkProgressBar *enc, *dec;
 	} progress;
+	guint present_source;
 	guint duration_timer_tag;
 	guint vumeter_timer_tag;
 	bool closed;
+	bool close_queued;
 	int cur_key;
 	struct play *play_dtmf_tone;
 	struct call *attended_call;
@@ -49,7 +85,7 @@ enum call_window_events {
 	MQ_ATTTRANSFER,
 };
 
-mtx_t last_data_mut;
+/* The GDK lock protects the window and filter associations. */
 static struct call_window *last_call_win = NULL;
 static struct vumeter_dec *last_dec = NULL;
 static struct vumeter_enc *last_enc = NULL;
@@ -84,12 +120,206 @@ static void call_window_update_vumeters(struct call_window *win)
 }
 
 
+static void codec_text(char *buf, size_t size, const struct aucodec *ac)
+{
+	if (ac)
+		g_snprintf(buf, size, "%s · %.3g kHz",
+			   str_casecmp(ac->name, "opus") ? ac->name : "Opus",
+			   ac->srate / 1000.0);
+	else
+		str_ncpy(buf, "—", size);
+}
+
+
+static bool report_recent(uint64_t updated, uint64_t now)
+{
+	return updated && now >= updated && now - updated < RTCP_STALE_MS;
+}
+
+
+static void report_delay(char *buf, size_t size, bool measured, uint32_t us)
+{
+	if (measured)
+		re_snprintf(buf, size, "%.1f ms", us / 1000.0);
+	else
+		str_ncpy(buf, "—", size);
+}
+
+
+static void report_loss(char *buf, size_t size, bool measured, int lost)
+{
+	if (measured)
+		re_snprintf(buf, size, "%d", lost);
+	else
+		str_ncpy(buf, "—", size);
+}
+
+
+static void report_bitrate(char *buf, size_t size, uint32_t bytes, uint64_t elapsed_ms)
+{
+	if (elapsed_ms)
+		re_snprintf(buf, size, "%.1f kb/s", bytes * 8.0 / elapsed_ms);
+	else
+		str_ncpy(buf, "—", size);
+}
+
+
+static const char *media_transport(const struct stream *stream)
+{
+	const struct sdp_media *sdp = stream_sdpmedia(stream);
+	const char *protocol = sdp_media_proto(sdp);
+
+	if (stream_is_secure(stream))
+		return "SRTP (encrypted)";
+	if (!sdp_media_rport(sdp))
+		return "—";
+	if (protocol && strstr(protocol, "SAVP"))
+		return "SRTP (encryption pending)";
+	return "RTP (encryption not confirmed)";
+}
+
+
+static enum network_status network_view(struct call_window *win,
+					struct call_media_view *view,
+					const struct stream *stream)
+{
+	static const char *const status[] = {
+		[NETWORK_WAITING] = "Awaiting RTCP",
+		[NETWORK_PARTIAL] = "Partial RTCP measurements",
+		[NETWORK_MEASURED] = "RTCP measurements available",
+		[NETWORK_STALE] = "No recent RTCP report",
+	};
+	struct stream_rtcp_report report;
+	struct call_media_interval previous = win->media_interval;
+	struct call_media_interval current = {
+		.time_ms = tmr_jiffies(),
+		.sent_bytes = stream_metric_get_tx_n_bytes(stream),
+		.received_bytes = stream_metric_get_rx_n_bytes(stream),
+	};
+	const uint64_t now = current.time_ms;
+	const uint64_t elapsed = stream && previous.time_ms ?
+		now - previous.time_ms : 0;
+	enum sip_transp transport = call_transp(win->call);
+	char rtt[32], tx_jitter[32], rx_jitter[32], tx_loss[32], rx_loss[32];
+	char tx_rate[32], rx_rate[32];
+	bool tx, rx, round_trip;
+	enum network_status state = NETWORK_WAITING;
+
+	if (stream)
+		win->media_interval = current;
+	stream_rtcp_get_report(stream, &report);
+	tx = report_recent(report.tx_updated_ms, now);
+	rx = report_recent(report.rx_updated_ms, now);
+	round_trip = report_recent(report.rtt_updated_ms, now);
+	if (tx && rx && round_trip)
+		state = NETWORK_MEASURED;
+	else if (tx || rx || round_trip)
+		state = NETWORK_PARTIAL;
+	else if (report.tx_updated_ms || report.rx_updated_ms || report.rtt_updated_ms)
+		state = NETWORK_STALE;
+
+	report_delay(rtt, sizeof rtt, round_trip, report.rtt_us);
+	report_delay(tx_jitter, sizeof tx_jitter, tx, report.tx_jitter_us);
+	report_delay(rx_jitter, sizeof rx_jitter, rx, report.rx_jitter_us);
+	report_loss(tx_loss, sizeof tx_loss, tx, report.tx_lost);
+	report_loss(rx_loss, sizeof rx_loss, rx, report.rx_lost);
+	report_bitrate(tx_rate, sizeof tx_rate, current.sent_bytes - previous.sent_bytes, elapsed);
+	report_bitrate(rx_rate, sizeof rx_rate, current.received_bytes - previous.received_bytes, elapsed);
+
+	re_snprintf(view->network, sizeof view->network,
+		    "Network quality: %s\n"
+		    "SIP transport: %s\n"
+		    "Media transport: %s\n"
+		    "Round-trip: %s\n"
+		    "Jitter: send %s / receive %s\n"
+		    "Lost packets: send %s / receive %s\n"
+		    "RTP payload: send %s / receive %s",
+		    status[state], transport == SIP_TRANSP_NONE ? "—" : sip_transp_name(transport),
+		    media_transport(stream), rtt, tx_jitter, rx_jitter,
+		    tx_loss, rx_loss, tx_rate, rx_rate);
+	return state;
+}
+
+
+/* Libre owns media state. Publish a copy without taking the GTK lock. */
+static void sample_call_media(void *arg)
+{
+	struct call_window *win = arg;
+	struct call_media_view view = {0};
+	struct audio *audio = call_audio(win->call);
+	const struct aucodec *tx = audio_codec(audio, true);
+	const struct aucodec *rx = audio_codec(audio, false);
+	char tx_codec[48], rx_codec[48];
+	enum network_status state;
+	bool codec_changed;
+
+	codec_text(tx_codec, sizeof tx_codec, tx);
+	codec_text(rx_codec, sizeof rx_codec, rx);
+	if (!tx && !rx)
+		str_ncpy(view.codec, "Codec: negotiating…", sizeof view.codec);
+	else if (!strcmp(tx_codec, rx_codec))
+		re_snprintf(view.codec, sizeof view.codec, "Codec: %s", tx_codec);
+	else
+		re_snprintf(view.codec, sizeof view.codec, "Codec: send %s / receive %s",
+			    tx_codec, rx_codec);
+	state = network_view(win, &view, audio_strm(audio));
+
+	if (mtx_trylock(win->media_lock) != thrd_success) {
+		++win->media_skipped;
+	}
+	else {
+		codec_changed = strcmp(win->media_view.codec, view.codec) != 0;
+		win->media_view = view;
+		mtx_unlock(win->media_lock);
+		++win->media_updates;
+		if ((tx || rx) && codec_changed)
+			info("gtk: call media %s\n", view.codec);
+		if (win->network_status != state) {
+			static const char *const names[] = {
+				"waiting", "partial", "measured", "stale",
+			};
+			win->network_status = state;
+			info("gtk: call network RTCP %s\n", names[state]);
+		}
+	}
+
+	tmr_start(&win->media_timer, MEDIA_REFRESH_MS, sample_call_media, win);
+}
+
+
+static void stop_call_media(struct call_window *win)
+{
+	if (!tmr_isrunning(&win->media_timer))
+		return;
+
+	tmr_cancel(&win->media_timer);
+	debug("gtk: call media sampling stopped, %u published, %u deferred\n",
+	      win->media_updates, win->media_skipped);
+}
+
+
+static void call_window_update_media(struct call_window *win)
+{
+	struct call_media_view view;
+
+	if (!win->media_lock || mtx_trylock(win->media_lock) != thrd_success)
+		return;
+	view = win->media_view;
+	mtx_unlock(win->media_lock);
+	if (view.codec[0] && strcmp(gtk_label_get_text(win->codec), view.codec))
+		gtk_label_set_text(win->codec, view.codec);
+	if (view.network[0] && strcmp(gtk_label_get_text(win->network), view.network))
+		gtk_label_set_text(win->network, view.network);
+}
+
+
 static gboolean call_timer(gpointer arg)
 {
 	struct call_window *win = arg;
 	if (!win || !win->call)
 		return false;
 	call_window_update_duration(win);
+	call_window_update_media(win);
 	return G_SOURCE_CONTINUE;
 }
 
@@ -108,7 +338,7 @@ static void vumeter_timer_start(struct call_window *win)
 {
 	if (!win->vumeter_timer_tag)
 		win->vumeter_timer_tag =
-			g_timeout_add(100, vumeter_timer, win);
+			gdk_threads_add_timeout(100, vumeter_timer, win);
 	if (win->vu.enc)
 		win->vu.enc->avg_rec = 0;
 	if (win->vu.dec)
@@ -151,33 +381,28 @@ static void call_window_set_vu_enc(struct call_window *win,
 
 void call_window_got_vu_dec(struct vumeter_dec *dec)
 {
-	mtx_lock(&last_data_mut);
 	if (last_call_win) {
 		call_window_set_vu_dec(last_call_win, dec);
 		last_dec = NULL;
 	}
 	else
 		last_dec = dec;
-	mtx_unlock(&last_data_mut);
 }
 
 
 void call_window_got_vu_enc(struct vumeter_enc *enc)
 {
-	mtx_lock(&last_data_mut);
 	if (last_call_win) {
 		call_window_set_vu_enc(last_call_win, enc);
 		last_enc = NULL;
 	}
 	else
 		last_enc = enc;
-	mtx_unlock(&last_data_mut);
 }
 
 
 static void got_call_window(struct call_window *win)
 {
-	mtx_lock(&last_data_mut);
 	if (last_enc) {
 		call_window_set_vu_enc(win, last_enc);
 		last_enc = NULL;
@@ -186,16 +411,28 @@ static void got_call_window(struct call_window *win)
 		call_window_set_vu_dec(win, last_dec);
 		last_dec = NULL;
 	}
-	if (!last_enc || !last_dec)
-		last_call_win = win;
-	mtx_unlock(&last_data_mut);
+	last_call_win = win;
+}
+
+
+static void request_close(struct call_window *win)
+{
+	int err;
+	if (win->close_queued)
+		return;
+	err = mqueue_push(win->mq, MQ_CLOSE, NULL);
+	if (err) {
+		warning("gtk: could not queue call window close (%m)\n", err);
+		return;
+	}
+	win->close_queued = true;
 }
 
 
 static void call_on_hangup(GtkToggleButton *btn, struct call_window *win)
 {
 	(void)btn;
-	mqueue_push(win->mq, MQ_CLOSE, win);
+	request_close(win);
 }
 
 
@@ -258,7 +495,7 @@ static gboolean call_on_window_close(GtkWidget *widget, GdkEventAny *event,
 {
 	(void)event;
 	(void)widget;
-	mqueue_push(win->mq, MQ_CLOSE, NULL);
+	request_close(win);
 	return TRUE;
 }
 
@@ -363,27 +600,43 @@ static void call_window_destructor(void *arg)
 {
 	struct call_window *window = arg;
 
+	stop_call_media(window);
 	gdk_threads_enter();
+	if (window->present_source) {
+		g_source_remove(window->present_source);
+		info("gtk: queued call window presentation cancelled\n");
+	}
+	if (window->duration_timer_tag)
+		g_source_remove(window->duration_timer_tag);
+	if (window->vumeter_timer_tag)
+		g_source_remove(window->vumeter_timer_tag);
+	if (last_call_win == window)
+		last_call_win = NULL;
 	gtk_mod_call_window_closed(window->mod, window);
+	captions_panel_free(window->captions);
 	gtk_widget_destroy(window->window);
 	mem_deref(window->transfer_dialog);
 	mem_deref(window->attended_transfer_dial);
 	gdk_threads_leave();
 
-	if (window->duration_timer_tag)
-		g_source_remove(window->duration_timer_tag);
-	if (window->vumeter_timer_tag)
-		g_source_remove(window->vumeter_timer_tag);
-
 	mem_deref(window->call);
+	mem_deref(window->media_lock);
 	mem_deref(window->mq);
 	mem_deref(window->vu.enc);
 	mem_deref(window->vu.dec);
 	mem_deref(window->attended_call);
+}
 
-	mtx_lock(&last_data_mut);
-	last_call_win = NULL;
-	mtx_unlock(&last_data_mut);
+
+static gboolean present_call_window(gpointer arg)
+{
+	struct call_window *win = arg;
+
+	win->present_source = 0;
+	gtk_widget_show_all(win->window);
+	gtk_window_present(GTK_WINDOW(win->window));
+	info("gtk: call window presented\n");
+	return G_SOURCE_REMOVE;
 }
 
 
@@ -393,20 +646,18 @@ struct call_window *call_window_new(struct call *call, struct gtk_mod *mod,
 	struct call_window *win;
 	GtkWidget *window, *label, *status, *button, *progress, *image;
 	GtkWidget *button_box, *vbox, *hbox;
-	GtkWidget *duration;
-	int err = 0;
+	GtkWidget *duration, *details;
 
-	err = mtx_init(&last_data_mut, mtx_plain) != thrd_success;
-	if (err)
-		return NULL;
-
-	win = mem_zalloc(sizeof(*win), call_window_destructor);
+	win = mem_zalloc(sizeof(*win), NULL);
 	if (!win)
 		return NULL;
 
-	err = mqueue_alloc(&win->mq, mqueue_handler, win);
-	if (err)
-		goto out;
+	if (mqueue_alloc(&win->mq, mqueue_handler, win))
+		return mem_deref(win);
+	tmr_init(&win->media_timer);
+	if (mutex_alloc(&win->media_lock))
+		warning("gtk: call media information unavailable\n");
+	mem_destructor(win, call_window_destructor);
 
 	window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
 	gtk_window_set_title(GTK_WINDOW(window), call_peeruri(call));
@@ -431,6 +682,23 @@ struct call_window *call_window_new(struct call *call, struct gtk_mod *mod,
 	status = gtk_label_new(NULL);
 	gtk_box_pack_start(GTK_BOX(vbox), status, FALSE, FALSE, 0);
 
+	/* Keep the negotiated rate visible while the network details are folded. */
+	label = gtk_label_new(win->media_lock ? "Codec: negotiating…" : "Codec: unavailable");
+	win->codec = GTK_LABEL(label);
+	gtk_label_set_line_wrap(win->codec, TRUE);
+	gtk_box_pack_start(GTK_BOX(vbox), label, FALSE, FALSE, 0);
+	details = gtk_expander_new("Network details");
+	gtk_widget_set_halign(details, GTK_ALIGN_CENTER);
+	gtk_box_pack_start(GTK_BOX(vbox), details, FALSE, FALSE, 4);
+	label = gtk_label_new(win->media_lock ? "Network quality: Awaiting RTCP" :
+					      "Network quality: unavailable");
+	win->network = GTK_LABEL(label);
+	gtk_label_set_xalign(win->network, 0.0f);
+	gtk_container_add(GTK_CONTAINER(details), label);
+	gtk_widget_set_tooltip_text(details,
+		"Measured by RTP and RTCP. Lost-packet counts are cumulative. "
+		"A dash indicates an unavailable or stale measurement.");
+
 	/* Progress bars */
 	hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 	gtk_box_set_spacing(GTK_BOX(hbox), 6);
@@ -438,7 +706,7 @@ struct call_window *call_window_new(struct call *call, struct gtk_mod *mod,
 	gtk_box_pack_start(GTK_BOX(vbox), hbox, FALSE, FALSE, 0);
 
 	/* Encoding vumeter */
-	image = gtk_image_new_from_icon_name("audio-input-microphone",
+	image = gtk_image_new_from_icon_name("audio-input-microphone-symbolic",
 			GTK_ICON_SIZE_BUTTON);
 	progress = gtk_progress_bar_new();
 	win->progress.enc = GTK_PROGRESS_BAR(progress);
@@ -446,12 +714,14 @@ struct call_window *call_window_new(struct call *call, struct gtk_mod *mod,
 	gtk_box_pack_start(GTK_BOX(hbox), progress, FALSE, FALSE, 0);
 
 	/* Decoding vumeter */
-	image = gtk_image_new_from_icon_name("audio-headphones",
+	image = gtk_image_new_from_icon_name("audio-headphones-symbolic",
 			GTK_ICON_SIZE_BUTTON);
 	progress = gtk_progress_bar_new();
 	win->progress.dec = GTK_PROGRESS_BAR(progress);
 	gtk_box_pack_end(GTK_BOX(hbox), progress, FALSE, FALSE, 0);
 	gtk_box_pack_end(GTK_BOX(hbox), image, FALSE, FALSE, 0);
+
+	win->captions = captions_panel_new(vbox, call_audio(call));
 
 	/* Buttons */
 	button_box = gtk_button_box_new(GTK_ORIENTATION_HORIZONTAL);
@@ -467,7 +737,7 @@ struct call_window *call_window_new(struct call *call, struct gtk_mod *mod,
 	gtk_box_pack_end(GTK_BOX(button_box), button, FALSE, TRUE, 0);
 	g_signal_connect(button, "clicked",
 			G_CALLBACK(call_on_hangup), win);
-	image = gtk_image_new_from_icon_name("call-stop",
+	image = gtk_image_new_from_icon_name("call-stop-symbolic",
 			GTK_ICON_SIZE_BUTTON);
 	gtk_button_set_image(GTK_BUTTON(button), image);
 
@@ -477,7 +747,7 @@ struct call_window *call_window_new(struct call *call, struct gtk_mod *mod,
 	gtk_box_pack_end(GTK_BOX(button_box), button, FALSE, TRUE, 0);
 	g_signal_connect(button, "clicked",
 					G_CALLBACK(call_on_transfer), win);
-	image = gtk_image_new_from_icon_name("forward",
+	image = gtk_image_new_from_icon_name("go-next-symbolic",
 					GTK_ICON_SIZE_BUTTON);
 	gtk_button_set_image(GTK_BUTTON(button), image);
 
@@ -493,7 +763,8 @@ struct call_window *call_window_new(struct call *call, struct gtk_mod *mod,
 		g_signal_connect(button, "clicked",
 			G_CALLBACK(call_window_transfer_attended_call), win);
 	}
-	image = gtk_image_new_from_icon_name("forward", GTK_ICON_SIZE_BUTTON);
+	image = gtk_image_new_from_icon_name("go-next-symbolic",
+			GTK_ICON_SIZE_BUTTON);
 	gtk_button_set_image(GTK_BUTTON(button), image);
 	gtk_widget_set_sensitive (button, FALSE);
 	gtk_widget_set_tooltip_text(button,
@@ -505,7 +776,7 @@ struct call_window *call_window_new(struct call *call, struct gtk_mod *mod,
 	gtk_box_pack_end(GTK_BOX(button_box), button, FALSE, TRUE, 0);
 	g_signal_connect(button, "toggled",
 			G_CALLBACK(call_on_hold_toggle), win);
-	image = gtk_image_new_from_icon_name("player_pause",
+	image = gtk_image_new_from_icon_name("media-playback-pause-symbolic",
 			GTK_ICON_SIZE_BUTTON);
 	gtk_button_set_image(GTK_BUTTON(button), image);
 
@@ -515,12 +786,9 @@ struct call_window *call_window_new(struct call *call, struct gtk_mod *mod,
 	gtk_box_pack_end(GTK_BOX(button_box), button, FALSE, TRUE, 0);
 	g_signal_connect(button, "toggled",
 			G_CALLBACK(call_on_mute_toggle), win);
-	image = gtk_image_new_from_icon_name("microphone-sensitivity-muted",
+	image = gtk_image_new_from_icon_name("microphone-sensitivity-muted-symbolic",
 			GTK_ICON_SIZE_BUTTON);
 	gtk_button_set_image(GTK_BUTTON(button), image);
-
-	gtk_widget_show_all(window);
-	gtk_window_present(GTK_WINDOW(window));
 
 	g_signal_connect(window, "delete_event",
 			G_CALLBACK(call_on_window_close), win);
@@ -533,6 +801,7 @@ struct call_window *call_window_new(struct call *call, struct gtk_mod *mod,
 	win->attended_call = mem_ref(attended_call);
 	win->mod = mod;
 	win->window = window;
+	gtk_mod_tray_watch_window(mod, window);
 	win->transfer_dialog = NULL;
 	win->attended_transfer_dial = NULL;
 	win->status = GTK_LABEL(status);
@@ -545,9 +814,10 @@ struct call_window *call_window_new(struct call *call, struct gtk_mod *mod,
 
 	got_call_window(win);
 
-out:
-	if (err)
-		mem_deref(win);
+	/* The libre thread owns the command queue. GTK's main loop maps and
+	 * activates the window, including native Wayland activation. */
+	win->present_source = gdk_threads_add_idle(present_call_window, win);
+	info("gtk: call window presentation queued\n");
 
 	return win;
 }
@@ -568,6 +838,10 @@ void call_window_closed(struct call_window *win, const char *reason)
 	if (!win)
 		return;
 
+	if (last_call_win == win)
+		last_call_win = NULL;
+	stop_call_media(win);
+	gtk_label_set_text(win->network, "Network quality: Call ended");
 	vumeter_timer_stop(win);
 	if (win->duration_timer_tag) {
 		g_source_remove(win->duration_timer_tag);
@@ -577,6 +851,7 @@ void call_window_closed(struct call_window *win, const char *reason)
 	gtk_widget_set_sensitive(win->buttons.attended_transfer, FALSE);
 	gtk_widget_set_sensitive(win->buttons.hold, FALSE);
 	gtk_widget_set_sensitive(win->buttons.mute, FALSE);
+	captions_panel_closed(win->captions);
 
 	if (reason && reason[0]) {
 		re_snprintf(buf, sizeof buf, "closed: %s", reason);
@@ -592,13 +867,16 @@ void call_window_closed(struct call_window *win, const char *reason)
 	win->call = mem_deref(win->call);
 	win->attended_call = mem_deref(win->attended_call);
 	win->closed = true;
-	mtx_destroy(&last_data_mut);
 
-	if (reason && strncmp(reason, user_trigger_reason,
-	    strlen(user_trigger_reason)) == 0) {
-		mqueue_push(win->mq, MQ_CLOSE, win);
-		return;
+	/* Clear the restore marker before queueing destruction. Tray activation
+	 * can reach GTK before the SIP queue releases this finished window. */
+	if (gtk_mod_tray_forget_hidden_window(win->window)) {
+		info("gtk: closing completed call window hidden in the system tray\n");
+		request_close(win);
 	}
+	else if (reason && strncmp(reason, user_trigger_reason,
+		 strlen(user_trigger_reason)) == 0)
+		request_close(win);
 }
 
 
@@ -609,8 +887,10 @@ void call_window_ringing(struct call_window *win)
 
 static void register_call_timer(struct call_window *win)
 {
+	if (win->media_lock && !tmr_isrunning(&win->media_timer))
+		tmr_start(&win->media_timer, 1, sample_call_media, win);
 	if (!win->duration_timer_tag) {
-		win->duration_timer_tag = g_timeout_add_seconds(
+		win->duration_timer_tag = gdk_threads_add_timeout_seconds(
 			1, call_timer, win);
 	}
 }
@@ -621,9 +901,7 @@ void call_window_progress(struct call_window *win)
 		return;
 
 	register_call_timer(win);
-	mtx_lock(&last_data_mut);
 	last_call_win = win;
-	mtx_unlock(&last_data_mut);
 	call_window_set_status(win, "progress");
 }
 
@@ -637,10 +915,9 @@ void call_window_established(struct call_window *win)
 
 	register_call_timer(win);
 
-	mtx_lock(&last_data_mut);
 	last_call_win = win;
-	mtx_unlock(&last_data_mut);
 	call_window_set_status(win, "established");
+	captions_panel_established(win->captions);
 }
 
 
@@ -663,3 +940,8 @@ bool call_window_is_for_call(struct call_window *win, struct call *call)
 	return win->call == call;
 }
 
+
+GtkWindow *call_window_active_widget(struct call_window *win)
+{
+	return win && win->call && !win->closed ? GTK_WINDOW(win->window) : NULL;
+}

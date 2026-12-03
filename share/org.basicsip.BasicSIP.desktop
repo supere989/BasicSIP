@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=BasicSIP
+GenericName=SIP softphone
+Comment=Make SIP calls with audio device selection and live captions
+Icon=call-start-symbolic
+Exec=basicsip
+Terminal=false
+Categories=GNOME;GTK;Network;Telephony;
+Keywords=VoIP;
+StartupNotify=true

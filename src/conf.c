@@ -180,7 +180,7 @@ int conf_path_get(char *path, size_t sz)
 		return err;
 #endif
 
-	if (re_snprintf(path, sz, "%s" DIR_SEP ".baresip", buf) < 0)
+	if (re_snprintf(path, sz, "%s" DIR_SEP ".basicsip", buf) < 0)
 		return ENOMEM;
 
 	return 0;

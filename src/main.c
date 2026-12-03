@@ -59,7 +59,7 @@ static void tmr_quit_handler(void *arg)
 static void usage(void)
 {
 	(void)re_fprintf(stderr,
-			 "Usage: baresip [options]\n"
+			 "Usage: basicsip [options]\n"
 			 "options:\n"
 			 "\t-4               Force IPv4 only\n"
 			 "\t-6               Force IPv6 only\n"
@@ -87,7 +87,7 @@ int main(int argc, char *argv[])
 	int af = AF_UNSPEC, run_daemon = false;
 	const char *ua_eprm = NULL;
 	const char *software =
-		"baresip v" BARESIP_VERSION " (" ARCH "/" OS ")";
+		"BasicSIP/" BARESIP_VERSION " (" ARCH "/" OS ")";
 	const char *execmdv[16];
 	const char *net_interface = NULL;
 	const char *audio_path = NULL;
@@ -108,7 +108,7 @@ int main(int argc, char *argv[])
 	 */
 	setbuf(stdout, NULL);
 
-	(void)re_fprintf(stdout, "baresip v%s"
+	(void)re_fprintf(stdout, "BasicSIP (baresip engine v%s)"
 			 " Copyright (C) 2010 - 2025"
 			 " Alfred E. Heggestad et al.\n",
 			 baresip_version());
@@ -253,6 +253,11 @@ int main(int argc, char *argv[])
 	 * Initialise the top-level baresip struct, must be
 	 * done AFTER configuration is complete.
 	*/
+	/* The standalone phone's audio policy also applies to preloaded
+	 * modules and profiles opened with -f. Library clients opt in. */
+	aucodec_enable_basicsip();
+	conf_config()->audio.srate_src = 48000;
+	conf_config()->audio.srate_play = 48000;
 	err = baresip_init(conf_config());
 	if (err) {
 		warning("main: baresip init failed (%m)\n", err);
@@ -305,6 +310,21 @@ int main(int argc, char *argv[])
 	err = conf_modules();
 	if (err)
 		goto out;
+	/* Older profiles may omit Opus or G.711 from their module list. */
+	if (!aucodec_find(baresip_aucodecl(), "opus", 48000, 2))
+		(void)module_preload("opus" MOD_EXT);
+	if (!aucodec_find(baresip_aucodecl(), "PCMU", 8000, 1) ||
+	    !aucodec_find(baresip_aucodecl(), "PCMA", 8000, 1))
+		(void)module_preload("g711" MOD_EXT);
+	if (!aucodec_find(baresip_aucodecl(), "opus", 48000, 2)) {
+		warning("BasicSIP: 48 kHz Opus unavailable. Check the profile's module path.\n");
+		err = ENOTSUP;
+		goto out;
+	}
+	if (!aucodec_find(baresip_aucodecl(), "PCMU", 8000, 1) ||
+	    !aucodec_find(baresip_aucodecl(), "PCMA", 8000, 1))
+		warning("BasicSIP: G.711 fallback unavailable. Check the profile's module path.\n");
+	info("BasicSIP audio preference: Opus, PCMU, PCMA\n");
 
 	if (run_daemon) {
 		err = sys_daemon();
@@ -314,7 +334,7 @@ int main(int argc, char *argv[])
 		log_enable_stdout(false);
 	}
 
-	info("baresip is ready.\n");
+	info("BasicSIP is ready.\n");
 
 	/* Execute any commands from input arguments */
 	for (i=0; i<execmdc; i++) {

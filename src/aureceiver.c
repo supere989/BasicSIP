@@ -701,8 +701,7 @@ int aurecv_start_player(struct audio_recv *ar, struct list *auplayl)
 	}
 
 out:
-
-	return 0;
+	return err;
 }
 
 

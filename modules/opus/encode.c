@@ -14,6 +14,7 @@
 struct auenc_state {
 	OpusEncoder *enc;
 	unsigned ch;
+	struct opus_param peer;
 };
 
 
@@ -67,6 +68,46 @@ static const char *chname(opus_int32 ch)
 #endif
 
 
+static int update_basicsip(struct auenc_state *aes,
+			   const struct auenc_param *param, const char *fmtp)
+{
+	const uint32_t bitrate = param && param->bitrate ? param->bitrate :
+		OPUS_BASICSIP_BITRATE;
+	opus_int32 target, max_bandwidth, bandwidth;
+	int err;
+
+	/* A NULL value from a bitrate-only update retains the negotiated limits. */
+	if (fmtp || !aes->peer.bitrate) {
+		struct opus_param defaults = {
+			.srate = 48000,
+			.bitrate = OPUS_BASICSIP_BITRATE,
+		};
+		opus_decode_fmtp(&defaults, fmtp);
+		aes->peer = defaults;
+	}
+	target = (opus_int32)min(bitrate, (uint32_t)aes->peer.bitrate);
+	target = min(target, OPUS_BASICSIP_BITRATE);
+	max_bandwidth = srate2bw(aes->peer.srate);
+	bandwidth = max_bandwidth == OPUS_BANDWIDTH_FULLBAND &&
+		target >= OPUS_BASICSIP_FULLBAND_MIN_BITRATE ? max_bandwidth : OPUS_AUTO;
+	err = opus_encoder_ctl(aes->enc, OPUS_SET_MAX_BANDWIDTH(max_bandwidth));
+	err |= opus_encoder_ctl(aes->enc, OPUS_SET_BANDWIDTH(bandwidth));
+	err |= opus_encoder_ctl(aes->enc, OPUS_SET_BITRATE(target));
+	err |= opus_encoder_ctl(aes->enc, OPUS_SET_FORCE_CHANNELS(aes->peer.stereo ? OPUS_AUTO : 1));
+	err |= opus_encoder_ctl(aes->enc, OPUS_SET_VBR(!aes->peer.cbr));
+	err |= opus_encoder_ctl(aes->enc, OPUS_SET_VBR_CONSTRAINT(1));
+	err |= opus_encoder_ctl(aes->enc, OPUS_SET_INBAND_FEC(aes->peer.inband_fec));
+	err |= opus_encoder_ctl(aes->enc, OPUS_SET_DTX(0));
+	if (err) {
+		warning("opus: could not configure the BasicSIP encoder\n");
+		return EPROTO;
+	}
+	info("opus: BasicSIP 48 kHz RTP, playback limit %d Hz, %d b/s target, %s\n",
+	     aes->peer.srate, target, aes->peer.cbr ? "CBR" : "constrained VBR");
+	return 0;
+}
+
+
 int opus_encode_update(struct auenc_state **aesp, const struct aucodec *ac,
 		       struct auenc_param *param, const char *fmtp)
 {
@@ -113,6 +154,8 @@ int opus_encode_update(struct auenc_state **aesp, const struct aucodec *ac,
 
 		*aesp = aes;
 	}
+	if (aucodec_basicsip_enabled())
+		return update_basicsip(aes, param, fmtp);
 
 	prm.srate      = 48000;
 	prm.bitrate    = OPUS_AUTO;

@@ -790,6 +790,8 @@ int audio_alloc(struct audio **ap, struct list *streaml,
 
 		tx->module = mem_ref(acc->ausrc_mod);
 		tx->device = mem_ref(acc->ausrc_dev);
+		str_ncpy(a->cfg.src_mod, tx->module, sizeof(a->cfg.src_mod));
+		str_ncpy(a->cfg.src_dev, tx->device, sizeof(a->cfg.src_dev));
 
 		info("audio: using account specific source: (%s,%s)\n",
 		     tx->module, tx->device);
@@ -810,6 +812,8 @@ int audio_alloc(struct audio **ap, struct list *streaml,
 		err |= aurecv_set_device(a->aur, acc->auplay_dev);
 		if (err)
 			goto out;
+		str_ncpy(a->cfg.play_mod, acc->auplay_mod, sizeof(a->cfg.play_mod));
+		str_ncpy(a->cfg.play_dev, acc->auplay_dev, sizeof(a->cfg.play_dev));
 
 		info("audio: using account specific player: (%s,%s)\n",
 		     acc->auplay_mod, acc->auplay_dev);
@@ -1338,6 +1342,10 @@ int audio_encoder_set(struct audio *a, const struct aucodec *ac,
 		struct auenc_param prm;
 
 		prm.bitrate = 0;        /* auto */
+		/* On SDP updates distinguish default peer parameters from a
+		 * bitrate-only adjustment, which leaves their limits untouched. */
+		if (aucodec_basicsip_enabled() && !params)
+			params = "";
 
 		err = ac->encupdh(&tx->enc, ac, &prm, params);
 		if (err) {
@@ -1697,6 +1705,10 @@ int audio_set_devicename(struct audio *a, const char *src, const char *play)
 
 	err  = str_dup(&a->tx.device, src);
 	err |= aurecv_set_device(a->aur, play);
+	if (!err) {
+		str_ncpy(a->cfg.src_dev, src, sizeof(a->cfg.src_dev));
+		str_ncpy(a->cfg.play_dev, play, sizeof(a->cfg.play_dev));
+	}
 
 	return err;
 }
@@ -1743,6 +1755,35 @@ int audio_set_source(struct audio *au, const char *mod, const char *device)
 }
 
 
+/** Change the configured microphone only and reopen it if transmitting. */
+int audio_configure_source(struct audio *a, const char *mod, const char *device)
+{
+	char *new_mod = NULL, *new_device = NULL;
+	int err;
+	if (!a || !mod || !device)
+		return EINVAL;
+
+	err = str_dup(&new_mod, mod);
+	if (!err)
+		err = str_dup(&new_device, device);
+	if (!err && a->started && (sdp_media_dir(stream_sdpmedia(a->strm)) & SDP_SENDONLY))
+		err = audio_set_source(a, mod, device);
+	if (err) {
+		mem_deref(new_mod);
+		mem_deref(new_device);
+		return err;
+	}
+
+	mem_deref(a->tx.module);
+	mem_deref(a->tx.device);
+	a->tx.module = new_mod;
+	a->tx.device = new_device;
+	str_ncpy(a->cfg.src_mod, new_mod, sizeof(a->cfg.src_mod));
+	str_ncpy(a->cfg.src_dev, new_device, sizeof(a->cfg.src_dev));
+	return 0;
+}
+
+
 /**
  * Set the audio player state to a new audio player module and device.
  * The current audio player will be stopped.
@@ -1770,6 +1811,10 @@ int audio_set_player(struct audio *a, const char *mod, const char *device)
 		goto out;
 
 	err = aurecv_start_player(a->aur, baresip_auplayl());
+	if (!err) {
+		str_ncpy(a->cfg.play_mod, mod, sizeof(a->cfg.play_mod));
+		str_ncpy(a->cfg.play_dev, device, sizeof(a->cfg.play_dev));
+	}
 out:
 	if (err) {
 		warning("audio: set player failed (%s.%s): %m\n",

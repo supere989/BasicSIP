@@ -362,6 +362,8 @@ static int audio_codecs_decode(struct account *acc, const struct pl *prm)
 		return EINVAL;
 
 	list_init(&acc->aucodecl);
+	if (aucodec_basicsip_enabled())
+		return 0;
 
 	if (0 == msg_param_exists(prm, "audio_codecs", &tmp)) {
 		struct pl acs;
@@ -1227,6 +1229,8 @@ int account_auth(const struct account *acc, char **username, char **password,
  */
 struct list *account_aucodecl(const struct account *acc)
 {
+	if (aucodec_basicsip_enabled())
+		return baresip_aucodecl();
 	return (acc && !list_isempty(&acc->aucodecl))
 		? (struct list *)&acc->aucodecl : baresip_aucodecl();
 }

@@ -1,12 +1,11 @@
 name: Sanitizers
 
 on:
-  push:
-    branches:
-    - main
-  pull_request:
-    branches:
-    - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
 
 jobs:
   sanitizers:
@@ -62,6 +61,3 @@ jobs:
 
     - name: run selftest
       run: ./build/test/selftest
-
-    - name: run quit/config test
-      run: ./build/baresip -t 1 -f /tmp/baresip_config

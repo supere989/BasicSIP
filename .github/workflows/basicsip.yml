@@ -1,0 +1,49 @@
+name: BasicSIP Linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        persist-credentials: false
+    - name: Install build dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libssl-dev zlib1g-dev libgtk-3-dev libpulse-dev libopus-dev
+    - name: Build Libre 4.6.0
+      run: |
+        mkdir -p build
+        git clone --depth 1 --branch v4.6.0 https://github.com/baresip/re.git build/libre-source
+        cmake -S build/libre-source -B build/libre -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_INSTALL_PREFIX="$PWD/build/libre-prefix" -DCMAKE_INSTALL_LIBDIR=lib
+        cmake --build build/libre --parallel 2
+        cmake --install build/libre
+    - name: Build BasicSIP and run engine self-tests
+      run: |
+        cmake -S . -B build/phone -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_PREFIX_PATH="$PWD/build/libre-prefix" \
+          -DMODULES='account;auconv;aufile;auresamp;ausine;contact;dtls_srtp;fakevideo;g711;gtk;ice;menu;mixausrc;opus;pulse;srtp;stdio;stun;uuid'
+        cmake --build build/phone --parallel 2
+        data="$PWD/test/data"
+        (cd build/phone && ./test/selftest -d "$data")
+    - name: Check local bundle
+      run: |
+        python3 packaging/basicsip/bundle.py \
+          --build build/phone --re-prefix build/libre-prefix \
+          --re-license build/libre-source/LICENSE --output build/bundle
+        status=0
+        build/bundle/basicsip -h >build/launcher-help.txt 2>&1 || status=$?
+        test "$status" -eq 254
+        grep -Fq 'Usage: basicsip' build/launcher-help.txt
+        test ! -e build/bundle/bin/whisper-cli
+        test ! -e build/bundle/models

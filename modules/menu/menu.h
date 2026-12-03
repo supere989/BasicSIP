@@ -15,6 +15,7 @@ enum statmode {
 struct menu{
 	struct tmr tmr_stat;          /**< Call status timer              */
 	struct play *play;            /**< Current audio player state     */
+	const struct call *ringing;   /**< Incoming ringtone owner        */
 	struct mbuf *dialbuf;         /**< Buffer for dialled number      */
 	struct call *xfer_call;       /**< Attended transfer call         */
 	struct call *xfer_targ;       /**< Transfer target call           */
@@ -70,3 +71,4 @@ int menu_get_call_ua(struct re_printf *pf, const struct cmd_arg *carg,
 		     struct ua **uap, struct call **callp);
 struct call *menu_find_call(call_match_h *matchh, const struct call *exclude);
 struct call *menu_find_call_state(enum call_state st);
+int menu_set_ringtone_device(const char *device);

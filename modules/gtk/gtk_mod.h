@@ -39,6 +39,8 @@ int gtk_mod_connect_attended(struct gtk_mod *, const char *uri,
 int gtk_mod_transfer(struct gtk_mod *, const char *uri,
 						struct call *attended_call);
 void gtk_mod_call_window_closed(struct gtk_mod *, struct call_window *);
+void gtk_mod_tray_watch_window(struct gtk_mod *, GtkWidget *);
+bool gtk_mod_tray_forget_hidden_window(GtkWidget *);
 
 /* Call Window */
 struct call_window *call_window_new(struct call *call, struct gtk_mod *mod,
@@ -53,6 +55,7 @@ void call_window_progress(struct call_window *);
 void call_window_established(struct call_window *);
 void call_window_transfer_failed(struct call_window *, const char *reason);
 bool call_window_is_for_call(struct call_window *, struct call *);
+GtkWindow *call_window_active_widget(struct call_window *);
 
 /* Dial Dialog */
 struct dial_dialog *dial_dialog_alloc(struct gtk_mod *,

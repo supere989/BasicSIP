@@ -142,6 +142,45 @@ static const struct sdp_format *sdp_media_rcodec(const struct sdp_media *m)
 }
 
 
+static bool is_common_audio_format(struct sdp_format *fmt, void *arg)
+{
+	(void)arg;
+	return fmt->sup && fmt->data;
+}
+
+
+static void prefer_basicsip_audio(struct sdp_media *m, bool local)
+{
+	/* Prepend in reverse priority without changing negotiated payload IDs. */
+	static const char *const names[] = {"PCMA", "PCMU", "opus"};
+
+	for (size_t i = 0; i < RE_ARRAY_SIZE(names); ++i) {
+		struct sdp_format *fmt = sdp_media_format_apply(m, local, NULL,
+			-1, names[i], -1, -1, local ? NULL : is_common_audio_format, NULL);
+		if (fmt && fmt->le.prev) {
+			struct list *formats = fmt->le.list;
+			list_unlink(&fmt->le);
+			list_prepend(formats, &fmt->le, fmt);
+		}
+	}
+}
+
+
+static int call_sdp_decode(struct call *call, struct mbuf *sdp, bool offer)
+{
+	int err = sdp_decode(call->sdp, sdp, offer);
+
+	if (!err && aucodec_basicsip_enabled()) {
+		struct sdp_media *m = stream_sdpmedia(audio_strm(call->audio));
+		/* Libre matches offer payloads and normally preserves peer ordering.
+		 * Apply our policy to both the SDP answer and local RTP selection. */
+		prefer_basicsip_audio(m, true);
+		prefer_basicsip_audio(m, false);
+	}
+	return err;
+}
+
+
 static void call_timer_start(struct call *call)
 {
 	debug("call: timer started\n");
@@ -1810,6 +1849,9 @@ static int auth_handler(char **username, char **password,
 }
 
 
+static bool have_common_audio_codecs(const struct call *call);
+
+
 static int sipsess_offer_handler(struct mbuf **descp,
 				 const struct sip_msg *msg, void *arg)
 {
@@ -1828,11 +1870,15 @@ static int sipsess_offer_handler(struct mbuf **descp,
 		call->got_offer = true;
 
 		/* Decode SDP Offer */
-		err = sdp_decode(call->sdp, msg->mb, true);
+		err = call_sdp_decode(call, msg->mb, true);
 		if (err) {
 			warning("call: reinvite: could not decode SDP offer:"
 				" %m\n", err);
 			return err;
+		}
+		if (aucodec_basicsip_enabled() && !have_common_audio_codecs(call)) {
+			warning("call: peer offer has no compatible audio codec\n");
+			return ENOTSUP;
 		}
 
 		if (aurx && !(sdp_media_dir(m) & SDP_SENDONLY))
@@ -1898,10 +1944,14 @@ static int sipsess_answer_handler(const struct sip_msg *msg, void *arg)
 	if (msg_ctype_cmp(&msg->ctyp, "multipart", "mixed"))
 		(void)sdp_decode_multipart(&msg->ctyp.params, msg->mb);
 
-	err = sdp_decode(call->sdp, msg->mb, false);
+	err = call_sdp_decode(call, msg->mb, false);
 	if (err) {
 		warning("call: could not decode SDP answer: %m\n", err);
 		return err;
+	}
+	if (aucodec_basicsip_enabled() && !have_common_audio_codecs(call)) {
+		warning("call: peer answer has no compatible audio codec\n");
+		return ENOTSUP;
 	}
 
 	/* note: before update_media */
@@ -2318,7 +2368,7 @@ int call_accept(struct call *call, struct sipsess_sock *sess_sock,
 
 	if (call->got_offer) {
 
-		err = sdp_decode(call->sdp, msg->mb, true);
+		err = call_sdp_decode(call, msg->mb, true);
 		if (err)
 			return err;
 
@@ -2344,15 +2394,15 @@ int call_accept(struct call *call, struct sipsess_sock *sess_sock,
 		 */
 
 		if (!have_common_audio_codecs(call) &&
-			!have_common_video_codecs(call)) {
-			info("call: no common audio or video codecs "
-				"- rejected\n");
+		    (aucodec_basicsip_enabled() || !have_common_video_codecs(call))) {
+			const char *detail = aucodec_basicsip_enabled() ?
+				"No compatible audio codec" :
+				"No common audio or video codecs";
+			info("call: %s - rejected\n", detail);
 
-			sip_treply(NULL, uag_sip(), msg,
-				   488, "Not Acceptable Here");
+			sip_treply(NULL, uag_sip(), msg, 488, "Not Acceptable Here");
 
-			call_event_handler(call, CALL_EVENT_CLOSED,
-					   "No common audio or video codecs");
+			call_event_handler(call, CALL_EVENT_CLOSED, "%s", detail);
 
 			return 0;
 		}
@@ -2479,12 +2529,12 @@ static void sipsess_progr_handler(const struct sip_msg *msg, void *arg)
 	 */
 	if (msg_ctype_cmp(&msg->ctyp, "application", "sdp")
 	    && mbuf_get_left(msg->mb)
-	    && !sdp_decode(call->sdp, msg->mb, false)) {
+	    && !call_sdp_decode(call, msg->mb, false)) {
 		media = true;
 	}
 	else if (msg_ctype_cmp(&msg->ctyp, "multipart", "mixed") &&
 		 !sdp_decode_multipart(&msg->ctyp.params, msg->mb) &&
-		 !sdp_decode(call->sdp, msg->mb, false)) {
+		 !call_sdp_decode(call, msg->mb, false)) {
 		media = true;
 	}
 	else
